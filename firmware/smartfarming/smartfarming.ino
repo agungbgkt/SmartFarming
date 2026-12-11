@@ -1,31 +1,28 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
-#include <Wire.h>
-#include <Adafruit_AHTX0.h>
-#include "secrets.h"
+#include <SPI.h>
+#include <LoRa.h>
+#include "secrets.h"   // WIFI_SSID, WIFI_PASS, MQTT_USER, MQTT_PASS
 
-// ---------- Pin sensor AHT (I2C) ----------
-#define SDA_PIN 16
-#define SCL_PIN 17
+// ---------- Pin LoRa (default VSPI ESP32) ----------
+#define LORA_SCK   5
+#define LORA_MISO  19
+#define LORA_MOSI  18
+#define LORA_SS    27
+#define LORA_RST   14
+#define LORA_DIO0  26
 
-// ---------- Identitas perangkat ----------
-// DEVICE_CODE harus sama persis dengan kolom device_code di tabel devices (Neon)
-const char* DEVICE_CODE = "ESP32-001";
-// CLIENT_ID harus unik per perangkat di broker
-const char* CLIENT_ID   = "esp32-kandang-01";
+// ---------- Setting LoRa (HARUS sama dengan transmitter) ----------
+#define LORA_FREQ       433E6
+#define LORA_SYNC_WORD  0xA5
 
 // ---------- Broker EMQX ----------
+const char* CLIENT_ID = "esp32-gateway-01";   // harus unik di broker
 const char* MQTT_HOST = "g8df1161.ala.asia-southeast1.emqxsl.com";
 const int   MQTT_PORT = 8883;
 
-// Interval kirim data (milidetik)
-const int SEND_EVERY_MIN = 15; // kirim di menit 00, 15, 30, 45
-int lastSentKey = -1; // penanda agar tidak kirim dua kali di menit yang sama
-bool firstSendDone = false; // kirim sekali saat pertama menyala
-
 // ---------- Sertifikat CA EMQX ----------
-// Ganti dengan isi file emqxsl-ca.crt (buka dengan Notepad, salin semuanya)
 const char* CA_CERT = R"EOF(
 -----BEGIN CERTIFICATE-----
 MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh
@@ -53,11 +50,94 @@ MrY=
 
 WiFiClientSecure net;
 PubSubClient mqtt(net);
-Adafruit_AHTX0 aht;
 
-char topicPublish[64];
-bool sensorOk = false;
+// ---------- Antrian kecil: menyimpan data bila MQTT/WiFi sedang putus ----------
+struct Reading {
+  char  id[32];
+  float temperature;
+  float humidity;
+};
+const int QUEUE_SIZE = 10;
+Reading queueBuf[QUEUE_SIZE];
+int qHead = 0, qCount = 0;
 
+void enqueue(const char* id, float t, float h) {
+  if (qCount == QUEUE_SIZE) {            // penuh: buang yang paling lama
+    qHead = (qHead + 1) % QUEUE_SIZE;
+    qCount--;
+  }
+  int tail = (qHead + qCount) % QUEUE_SIZE;
+  strncpy(queueBuf[tail].id, id, sizeof(queueBuf[tail].id) - 1);
+  queueBuf[tail].id[sizeof(queueBuf[tail].id) - 1] = '\0';
+  queueBuf[tail].temperature = t;
+  queueBuf[tail].humidity = h;
+  qCount++;
+}
+
+// Kirim isi antrian ke MQTT selama koneksi ada
+void flushQueue() {
+  while (qCount > 0 && mqtt.connected()) {
+    Reading& r = queueBuf[qHead];
+
+    char topic[64];
+    snprintf(topic, sizeof(topic), "kandang/%s/data", r.id);
+
+    char payload[64];
+    snprintf(payload, sizeof(payload),
+             "{\"temperature\":%.1f,\"humidity\":%.1f}",
+             r.temperature, r.humidity);
+
+    bool ok = mqtt.publish(topic, payload);
+    Serial.printf("MQTT publish %s -> %s : %s\n", ok ? "OK" : "GAGAL", topic, payload);
+    if (!ok) break;                      // coba lagi di putaran berikutnya
+
+    qHead = (qHead + 1) % QUEUE_SIZE;
+    qCount--;
+  }
+}
+
+// ---------- LoRa ----------
+bool initLoRa() {
+  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_SS);
+  LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(LORA_FREQ)) return false;
+  LoRa.setSyncWord(LORA_SYNC_WORD);
+  LoRa.setSpreadingFactor(9);
+  LoRa.setSignalBandwidth(125E3);
+  LoRa.setCodingRate4(5);
+  LoRa.enableCrc();
+  return true;
+}
+
+void handleLoRa() {
+  int size = LoRa.parsePacket();
+  if (size == 0) return;
+
+  char buf[128];
+  int n = 0;
+  while (LoRa.available() && n < (int)sizeof(buf) - 1) buf[n++] = (char)LoRa.read();
+  buf[n] = '\0';
+  while (LoRa.available()) LoRa.read();  // buang sisa bila terlalu panjang
+
+  Serial.printf("LoRa terima (RSSI %d, SNR %.1f): %s\n",
+                LoRa.packetRssi(), LoRa.packetSnr(), buf);
+
+  char id[32];
+  float t, h;
+  if (sscanf(buf, "{\"id\":\"%31[A-Za-z0-9_-]\",\"temperature\":%f,\"humidity\":%f}",
+             id, &t, &h) != 3) {
+    Serial.println("Format paket tidak dikenal, dibuang");
+    return;
+  }
+  if (t < -40 || t > 85 || h < 0 || h > 100) {
+    Serial.println("Nilai di luar rentang sensor, dibuang");
+    return;
+  }
+
+  enqueue(id, t, h);
+}
+
+// ---------- WiFi / NTP / MQTT ----------
 void connectWiFi() {
   Serial.printf("Menyambung WiFi %s", WIFI_SSID);
   WiFi.mode(WIFI_STA);
@@ -66,7 +146,7 @@ void connectWiFi() {
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
-    if (millis() - start > 30000) {   // gagal 30 detik: restart
+    if (millis() - start > 30000) {
       Serial.println("\nWiFi gagal, restart...");
       ESP.restart();
     }
@@ -77,7 +157,7 @@ void connectWiFi() {
 // TLS butuh jam yang benar untuk memeriksa masa berlaku sertifikat
 void syncTime() {
   Serial.print("Sinkron waktu NTP");
-  configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");  // WIB
+  configTime(7 * 3600, 0, "pool.ntp.org", "time.google.com");
   time_t now = time(nullptr);
   unsigned long start = millis();
   while (now < 1700000000) {
@@ -92,53 +172,47 @@ void syncTime() {
   Serial.println(" OK");
 }
 
-void connectMqtt() {
-  while (!mqtt.connected()) {
+unsigned long lastWifiTry = 0;
+unsigned long wifiDownSince = 0;
+unsigned long lastMqttTry = 0;
+
+// Non-blocking supaya paket LoRa tetap terbaca saat WiFi/MQTT bermasalah
+void maintainConnections() {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiDownSince == 0) wifiDownSince = millis();
+    if (millis() - wifiDownSince > 10UL * 60UL * 1000UL) {   // putus > 10 menit
+      Serial.println("WiFi putus terlalu lama, restart...");
+      ESP.restart();
+    }
+    if (millis() - lastWifiTry > 10000) {
+      lastWifiTry = millis();
+      Serial.println("WiFi putus, mencoba menyambung ulang...");
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
+    return;
+  }
+  wifiDownSince = 0;
+
+  if (!mqtt.connected()) {
+    if (lastMqttTry != 0 && millis() - lastMqttTry < 5000) return;
+    lastMqttTry = millis();
     Serial.print("Menyambung MQTT...");
     if (mqtt.connect(CLIENT_ID, MQTT_USER, MQTT_PASS)) {
       Serial.println("terhubung");
     } else {
       // rc -2: TLS/TCP gagal (cek CA, jam, host) | rc 5: username/password salah
-      Serial.printf("gagal rc=%d, ulang 5 detik\n", mqtt.state());
-      delay(5000);
-      if (WiFi.status() != WL_CONNECTED) connectWiFi();
+      Serial.printf("gagal rc=%d\n", mqtt.state());
     }
   }
-}
-
-void sendReading() {
-  if (!sensorOk) {
-    sensorOk = aht.begin(&Wire);
-    if (!sensorOk) {
-      Serial.println("AHT belum terdeteksi, dilewati");
-      return;
-    }
-  }
-
-  sensors_event_t hum, temp;
-  aht.getEvent(&hum, &temp);
-
-  if (isnan(temp.temperature) || isnan(hum.relative_humidity)) {
-    Serial.println("Pembacaan AHT tidak valid, dilewati");
-    return;
-  }
-
-  char payload[100];
-  snprintf(payload, sizeof(payload),
-           "{\"temperature\":%.1f,\"humidity\":%.1f}",
-           temp.temperature, hum.relative_humidity);
-
-  bool ok = mqtt.publish(topicPublish, payload);
-  Serial.printf("publish %s -> %s : %s\n", ok ? "OK" : "GAGAL", topicPublish, payload);
 }
 
 void setup() {
   Serial.begin(115200);
   delay(500);
 
-  Wire.begin(SDA_PIN, SCL_PIN);
-  sensorOk = aht.begin(&Wire);
-  Serial.println(sensorOk ? "AHT terdeteksi" : "AHT TIDAK terdeteksi, cek kabel");
+  if (initLoRa()) Serial.println("LoRa siap");
+  else            Serial.println("LoRa GAGAL, cek wiring/pin");
 
   connectWiFi();
   syncTime();
@@ -147,36 +221,15 @@ void setup() {
   // Untuk tes sementara bila sertifikat bermasalah, ganti baris di atas dengan:
   // net.setInsecure();
 
-  snprintf(topicPublish, sizeof(topicPublish), "kandang/%s/data", DEVICE_CODE);
-  Serial.printf("Topik publish: %s\n", topicPublish);
-
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setKeepAlive(30);
   mqtt.setBufferSize(256);
 }
 
 void loop() {
-  if (WiFi.status() != WL_CONNECTED) connectWiFi();
-  if (!mqtt.connected()) connectMqtt();
+  maintainConnections();
   mqtt.loop();
 
-  struct tm t;
-  if (!getLocalTime(&t, 0)) return;   // waktu belum siap
-
-  // Kirim sekali saat pertama menyala (untuk cek koneksi), tanpa menunggu menit 00/15/30/45
-  if (!firstSendDone) {
-    firstSendDone = true;
-    sendReading();
-  }
-
-  // Kirim di menit kelipatan 15
-  if (t.tm_min % SEND_EVERY_MIN == 0) {
-    int key = t.tm_yday * 1440 + t.tm_hour * 60 + t.tm_min;
-    if (key != lastSentKey) {
-      lastSentKey = key;
-      sendReading();
-    }
-  }
-
-  delay(200);
+  handleLoRa();    // baca paket dari kandang
+  flushQueue();    // kirim ke EMQX bila koneksi ada
 }
